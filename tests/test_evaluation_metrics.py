@@ -1,4 +1,4 @@
-"""Reviewer 4 metric denominator and stage-selection tests."""
+"""Metric denominator and stage-selection tests."""
 
 from __future__ import annotations
 
@@ -276,6 +276,59 @@ def test_residual_violation_counts_cross_type_remaining_error() -> None:
 
     assert metric["residual_violation_rate_by_type"]["schema_violation"] == 1.0
     assert metric["residual_violation_rate"] == 1.0
+
+
+def test_controlled_overall_rates_are_type_macro_averages() -> None:
+    rows = [
+        {
+            "injected_label": "schema_violation",
+            "initial_labels": ["schema_violation"],
+            "final_reference_labels": [],
+            "final_reference_evaluable": True,
+        },
+        {
+            "injected_label": "schema_violation",
+            "initial_labels": [],
+            "final_reference_labels": ["schema_violation"],
+            "final_reference_evaluable": True,
+        },
+        {
+            "injected_label": "illegal_action",
+            "initial_labels": ["illegal_action"],
+            "final_reference_labels": [],
+            "final_reference_evaluable": True,
+        },
+    ]
+
+    metric = verifier_metrics(rows)
+
+    assert metric["detection_recall_by_type"] == {
+        "illegal_action": 1.0,
+        "schema_violation": 0.5,
+    }
+    assert metric["detection_recall"] == 0.75
+    assert metric["detection_recall_micro"] == 2 / 3
+    assert metric["residual_violation_rate"] == 0.25
+    assert metric["residual_violation_rate_micro"] == 1 / 3
+
+
+def test_target_detection_is_distinct_from_candidate_rejection() -> None:
+    metric = verifier_metrics(
+        [
+            {
+                "violation_type": "schema_violation",
+                "initial_labels": ["scene_mismatch"],
+                "first_pass_rejected": True,
+                "final_reference_labels": [],
+                "final_reference_evaluable": True,
+            }
+        ]
+    )
+
+    assert metric["detection_recall"] == 0.0
+    assert metric["n_target_detected"] == 0
+    assert metric["n_target_undetected"] == 1
+    assert metric["n_first_pass_rejected"] == 1
 
 
 def test_efficiency_metrics_report_explicit_protocol_metadata() -> None:

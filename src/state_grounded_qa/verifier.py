@@ -66,7 +66,7 @@ def chi_schema(candidate: Any) -> tuple[bool, list[str]]:
         and all(isinstance(item, str) for item in value["evidence_ids"])
         and isinstance(value["scene_refs"], Mapping)
         and (value["current_step_id"] is None or isinstance(value["current_step_id"], str))
-        and value["progress_status"] in {None, "not_started", "in_progress", "completed"}
+        and value["progress_status"] in (None, "not_started", "in_progress", "completed")
         and isinstance(value["remaining_step_ids"], list)
         and all(isinstance(item, str) for item in value["remaining_step_ids"])
         and (value["next_action_id"] is None or isinstance(value["next_action_id"], str))

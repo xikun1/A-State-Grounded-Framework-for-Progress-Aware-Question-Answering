@@ -1,4 +1,9 @@
-"""Compute state-construction or progress/action metrics."""
+"""Compute state-construction or progress/action metrics.
+
+The stage selector accepts the compact field names used by the original
+records and the explicit ``runtime_state``/``final_verified_response`` names
+used by supplementary evaluation records.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +27,10 @@ def main() -> None:
         "--stage",
         choices=("prediction", "state", "initial_candidate", "final_verified"),
         default="prediction",
-        help="Prediction object to score; use state for Table 5 and final_verified for Table 6",
+        help=(
+            "Prediction object to score; use state/runtime_state for Table 5 "
+            "and final_verified/final_verified_response for Table 6"
+        ),
     )
     args = parser.parse_args()
     metric = state_construction_metrics if args.track == "state" else progress_action_metrics

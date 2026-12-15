@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import json
 import sys
 from pathlib import Path
@@ -14,7 +15,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from evaluation.verifier_metrics import verifier_metrics  # noqa: E402
 from evaluation.reference_constraints import reference_violation_labels  # noqa: E402
-from evaluation.violation_injection import INJECTORS  # noqa: E402
+from evaluation.violation_injection import (  # noqa: E402
+    INJECTORS,
+    INJECTOR_VARIANTS,
+    VIOLATION_SUBTYPES,
+    inject_violation,
+)
 from run_verifier_evaluation import evaluate  # noqa: E402
 from state_grounded_qa.schemas import EvidenceRecord, RuntimeState  # noqa: E402
 from state_grounded_qa.progress import TaskGraph  # noqa: E402
@@ -24,7 +30,11 @@ from audit_table11 import (  # noqa: E402
     _compare_main_and_natural_tracks,
     _index_records,
 )
-from run_verifier_evaluation import _run_pipeline, _run_with_retry_if_needed  # noqa: E402
+from run_verifier_evaluation import (  # noqa: E402
+    _run_pipeline,
+    _run_with_retry_if_needed,
+    _write_evaluation_csv,
+)
 
 
 def fixture_row() -> dict:
@@ -36,6 +46,19 @@ def fixture_row() -> dict:
     row["reference_evidence"] = copy.deepcopy(row["evidence"])
     row["reference_task_graph"] = copy.deepcopy(row["task_graph"])
     return row
+
+
+@pytest.mark.parametrize("status", [[], {}])
+def test_non_scalar_progress_status_is_a_schema_violation(status: list | dict) -> None:
+    row = fixture_row()
+    state = RuntimeState.from_dict(row["runtime_state"])
+    evidence = [EvidenceRecord(**item) for item in row["evidence"]]
+    candidate = json.dumps({**row["response"], "progress_status": status})
+
+    online = verify_response(candidate, state, evidence)
+    assert not online.accepted
+    assert online.failure_labels == ["schema_violation"]
+    assert reference_violation_labels(candidate, state, evidence) == (["schema_violation"], True)
 
 
 def test_controlled_full_verifier_evaluation_runs_retry_and_final_recheck() -> None:
@@ -53,6 +76,192 @@ def test_controlled_full_verifier_evaluation_runs_retry_and_final_recheck() -> N
     assert metric["detection_recall"] == 1.0
     assert metric["residual_violation_rate"] == 0.0
     assert metric["retry_rate"] == 1.0
+
+
+def test_controlled_injections_record_target_and_all_returned_labels() -> None:
+    row = fixture_row()
+    outcomes = evaluate([row], procedure="controlled")
+
+    detected = {
+        item["injected_label"]: item
+        for item in outcomes
+        if item["injected_label"] is not None
+    }
+
+    assert set(detected) == set(INJECTORS)
+    assert all(item["injected_label"] in item["detected_violations"] for item in detected.values())
+    assert all(item["target_violation_detected"] for item in detected.values())
+    assert all(item["first_pass_rejected"] for item in detected.values())
+
+
+def test_standalone_injector_preserves_target_labels_for_fixture() -> None:
+    row = fixture_row()
+    state = RuntimeState.from_dict(row["runtime_state"])
+    evidence = [EvidenceRecord(**item) for item in row["evidence"]]
+    graph = TaskGraph.from_dict(row["task_graph"])
+    context = {
+        "state": row["runtime_state"],
+        "task_graph": row["task_graph"],
+        "retrieved_evidence": row["evidence"],
+    }
+
+    assert set(INJECTOR_VARIANTS) == set(VIOLATION_SUBTYPES)
+    for label, variants in INJECTOR_VARIANTS.items():
+        assert set(variants) == set(VIOLATION_SUBTYPES[label])
+        for subtype in variants:
+            candidate = inject_violation(
+                label,
+                row["response"],
+                context,
+                violation_subtype=subtype,
+            )
+            result = verify_response(candidate, state, evidence, graph)
+            assert label in result.failure_labels, (label, subtype, result.failure_labels)
+
+
+def test_injection_uses_relation_entities_and_resolved_branch_conditions() -> None:
+    row = fixture_row()
+    state, graph = row["runtime_state"], row["task_graph"]
+    state["scene"]["object_relations"] = [
+        {"subject": "out_of_state_entity", "relation": "near", "object": "out_of_state_entity_2"}
+    ]
+    graph["nodes"][0]["active_if"] = {"path": "scene.location", "equals": "north"}
+    graph["nodes"].append(
+        {"node_id": "south_step", "active_if": {"path": "scene.location", "equals": "south"}}
+    )
+    context = {"state": state, "task_graph": graph}
+    entity = inject_violation("scene_mismatch", row["response"], context, violation_subtype="entity_reference")
+    branch = inject_violation("progress_mismatch", row["response"], context, violation_subtype="branch_path")
+
+    assert entity["scene_refs"]["entity_ids"] == ["lever", "out_of_state_entity_3"]
+    assert branch["current_step_id"] == "south_step"
+
+
+@pytest.mark.parametrize(
+    ("label", "subtype"),
+    [("progress_mismatch", "remaining_steps"), ("duplicate_step", "repeated_remaining")],
+)
+def test_injection_changes_an_empty_step_list(label: str, subtype: str) -> None:
+    row = fixture_row()
+    state, graph = row["runtime_state"], row["task_graph"]
+    state["task"].update(
+        current_step=None,
+        completed_steps=["step_1", "step_2"],
+        remaining_steps=[],
+        progress_status="completed",
+    )
+    response = dict(row["response"], current_step_id=None, remaining_step_ids=[], progress_status="completed")
+    perturbed = inject_violation(label, response, {"state": state, "task_graph": graph}, violation_subtype=subtype)
+    result = verify_response(
+        perturbed,
+        RuntimeState.from_dict(state),
+        [EvidenceRecord(**item) for item in row["evidence"]],
+        TaskGraph.from_dict(graph),
+    )
+
+    assert response["remaining_step_ids"] == []
+    assert perturbed["remaining_step_ids"]
+    assert label in result.failure_labels
+
+
+def test_order_injection_uses_actual_unmet_predecessors_or_reverses_the_route() -> None:
+    row = fixture_row()
+    state, graph = row["runtime_state"], row["task_graph"]
+    response = row["response"]
+    evidence = [EvidenceRecord(**item) for item in row["evidence"]]
+    context = {"state": state, "task_graph": graph}
+    graph["nodes"][1]["predecessors"] = []
+    swapped = inject_violation("order_violation", response, context, violation_subtype="reversed_dependency")
+    result = verify_response(swapped, RuntimeState.from_dict(state), evidence, TaskGraph.from_dict(graph))
+    assert swapped["remaining_step_ids"] == ["step_2", "step_1"]
+    assert "order_violation" in result.failure_labels
+
+    graph["nodes"][1]["predecessors"] = ["step_1"]
+    graph["nodes"].extend(
+        [{"node_id": "step_3", "predecessors": ["step_2"]}, {"node_id": "step_4", "predecessors": ["step_3"]}]
+    )
+    state["task"].update(completed_steps=["step_1", "step_2"], current_step="step_3", remaining_steps=["step_4"])
+    response = dict(response, current_step_id="step_3", remaining_step_ids=["step_4"])
+    perturbed = inject_violation("order_violation", response, context, violation_subtype="unmet_predecessor")
+    result = verify_response(perturbed, RuntimeState.from_dict(state), evidence, TaskGraph.from_dict(graph))
+    assert (perturbed["current_step_id"], perturbed["remaining_step_ids"]) == ("step_4", ["step_3"])
+    assert "order_violation" in result.failure_labels
+
+
+@pytest.mark.parametrize("wrong_location", [False, True])
+def test_controlled_evidence_reselects_valid_injections_and_retains_real_misses(wrong_location: bool) -> None:
+    row = fixture_row()
+    row["evidence"][0]["scene_constraints"] = {"locations": ["north"]}
+    row["evidence"].append(
+        {
+            "evidence_id": "e2",
+            "text": "Continue.",
+            "source": "fixture",
+            "scene_constraints": {"locations": ["south" if wrong_location else "north"]},
+        }
+    )
+    row["reference_evidence"] = copy.deepcopy(row["evidence"])
+    row["violation_subtypes"] = {"evidence_mismatch": "evidence_association"}
+    row["retry_response"] = row["response"]
+
+    detection = evaluate([row], procedure="controlled")
+    full = evaluate([row], procedure="controlled-full")
+    detection_record, full_record = [
+        next(item for item in outcomes if item["injected_label"] == "evidence_mismatch")
+        for outcomes in (detection, full)
+    ]
+    expected_subtype = "evidence_association" if wrong_location else "invalid_evidence_id"
+    for record in (detection_record, full_record):
+        assert record["violation_subtype"] == expected_subtype
+        assert record["reference_violations"] == ["evidence_mismatch"]
+        assert record["target_violation_detected"] is not wrong_location
+    assert detection_record["sample_id"] == full_record["sample_id"]
+    assert full_record["residual_violation"] is wrong_location
+    if wrong_location:
+        assert full_record["perturbed_candidate"]["evidence_ids"] == ["e2"]
+    counts = verifier_metrics(detection)["detection_recall_counts"]["evidence_mismatch"]
+    assert (counts["n_total"], counts["n_detected"]) == (1, int(not wrong_location))
+
+
+def test_controlled_full_records_subtype_reference_labels_and_actual_retry() -> None:
+    row = fixture_row()
+    row["retry_responses"] = {label: copy.deepcopy(row["response"]) for label in INJECTORS}
+
+    outcomes = evaluate([row], procedure="controlled-full")
+
+    assert len(outcomes) == len(INJECTORS)
+    for outcome in outcomes:
+        label = outcome["violation_type"]
+        assert label in INJECTORS
+        assert outcome["violation_subtype"] in VIOLATION_SUBTYPES[label]
+        assert label in outcome["reference_violations"]
+        assert label in outcome["detected_violations"]
+        assert outcome["target_violation_detected"] is True
+        assert outcome["first_pass_rejected"] is True
+        assert outcome["retry_used"] is True
+        assert outcome["retry_accepted"] is True
+        assert outcome["fallback_used"] is False
+        assert outcome["residual_violation"] is False
+
+
+def test_controlled_csv_fields_match_metric_counts(tmp_path: Path) -> None:
+    row = fixture_row()
+    row["retry_responses"] = {label: copy.deepcopy(row["response"]) for label in INJECTORS}
+    outcomes = evaluate([row], procedure="controlled-full")
+    csv_path = tmp_path / "controlled_outcomes.csv"
+    _write_evaluation_csv(csv_path, outcomes)
+
+    with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+        records = list(csv.DictReader(stream))
+    metric = verifier_metrics(outcomes)
+
+    assert len(records) == metric["n_perturbed"]
+    assert sum(record["target_violation_detected"].lower() == "true" for record in records) == metric[
+        "n_target_detected"
+    ]
+    assert sum(record["residual_violation"].lower() == "true" for record in records) == metric[
+        "n_residual_violations"
+    ]
 
 
 def test_full_verifier_evaluation_does_not_inject_and_accepts_without_retry() -> None:
