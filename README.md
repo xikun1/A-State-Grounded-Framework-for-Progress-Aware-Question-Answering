@@ -68,18 +68,66 @@ python scripts/run_progress_evaluation.py --input INPUT.jsonl --output ../evalua
 python scripts/run_progress_evaluation.py --input INPUT.jsonl --output ../evaluation_outputs/final_metrics.json --track progress_action --stage final_verified
 ```
 
-Next-action Accuracy counts null actions as incorrect, including when the acceptable-action reference set is empty. Action Validity and Illegal-action rates use non-null proposed actions as their denominator. `non_null_action_recommendation_rate` reports coverage. Precondition/Order Violation Rate also uses non-null actions; missing independent reference constraints are reported as unevaluable rather than false. Duplicate-step scoring is unchanged.
+`state` reads the runtime-state object for Table 5; `final_verified` reads the final structured response for Table 6. Each input row may use `reference` or `reference_state` (and may also provide `reference_labels`) as the independent label source. The progress evaluator reports both fractional metrics and paper-facing `*_percent` fields. Full Method action counts include `n_requests`, `n_null_actions`, `n_non_null_actions`, `n_valid_actions`, and `n_illegal_actions`.
+
+Next-action Accuracy counts null actions as incorrect, including when the acceptable-action reference set is empty. Action Validity and Illegal-action rates use non-null proposed actions as their denominator. `non_null_action_recommendation_rate` uses all requests as its denominator. Precondition/Order Violation Rate also uses non-null actions; missing independent reference constraints are reported as unevaluable rather than false. Duplicate-step scoring is unchanged.
 
 ## Verifier evaluation
 
-All verifier procedures use the existing pipeline, one retry at most, and conservative fallback where needed. For offline evaluation, `retrieved_evidence` is the preferred already-selected generation-time evidence collection; `evidence` remains compatible as the legacy selected collection. The records are serialized and verified in their supplied order without re-filtering, embedding, ranking, or top-k truncation, and the same collection is used for the initial candidate, retry, and fallback. Independent reference information must be supplied for the dimensions being checked. Legal actions are resolved in this order: `reference_legal_actions`, `reference_labels.reference_legal_actions`, `reference.legal_actions`, then `reference_runtime_state.action.available_actions`; an explicit empty list is authoritative, and a missing set is unevaluable rather than copied from `runtime_state`. The same reference context is rechecked against the actual initial, retry, and final responses. Supplied final labels are retained only as `supplied_final_reference_*` cross-check fields; formal final validity and residual labels come from the recomputed final response. Full-sample residual and valid non-fallback rates are `null` when any final reference check is unevaluable, with evaluability counts retained.
+### Reproduce Tables 10 and 12 from the archived outcomes
+
+The default request-level CSVs in `data/verification_records/` reproduce the values reported in the current manuscript's Tables 10 and 12. The default Table 10 CSV contains the revised outcomes confirmed by the experiment authors. The original Table 10 outcomes are archived separately. `results/reported_metrics/verifier_results.csv` transcribes the current manuscript's aggregate values.
+
+| File | Version and contents |
+|---|---|
+| `controlled_verification_records.csv` | Current Table 10, with 8,000 revised outcomes. Fields include request IDs, injected class (blank for clean candidates), first-pass labels, reference validity, retry/fallback flags, and final reference labels. |
+| `controlled_verification_records_original.csv` | Original Table 10, with 8,000 outcomes from the earlier manuscript revision and the same field layout. |
+| `verification_recovery_records.csv` | Original Table 12, with 5,000 outcomes covering request IDs, reference validity, acceptance, retry, recovery, fallback, and valid non-fallback status. |
+
+Run the statistical reproduction from the repository root with standard-library Python. The script uses the supplied outcomes without starting a model, FAISS, or UE5.
 
 ```bash
-# Table 10: Controlled Verification, initial detection
-python scripts/run_verifier_evaluation.py --procedure controlled --input path/to/accepted_candidates.jsonl --output ../evaluation_outputs/controlled_metrics.json
+python scripts/reproduce_verification_tables.py
+```
+
+The default command prints both current tables and writes `evaluation_outputs/verification_reproduction/table10_reproduced.csv` and `evaluation_outputs/verification_reproduction/table12_reproduced.csv`. To reproduce the original Table 10, select its archived CSV and use a separate output directory. The original Table 10 has 96.3% overall detection recall and a 1.6% overall residual violation rate. Both commands use the same Table 12 records.
+
+```bash
+python scripts/reproduce_verification_tables.py --controlled-records data/verification_records/controlled_verification_records_original.csv --output-dir evaluation_outputs/verification_reproduction_original
+```
+
+The script also accepts complete `--evaluation-csv` exports from the `controlled-full` and `full` procedures.
+
+```bash
+python scripts/reproduce_verification_tables.py --controlled-records ../evaluation_outputs/controlled_full_outcomes.csv --recovery-records ../evaluation_outputs/full_outcomes.csv
+```
+
+Use `--output-dir` to change the destination. Table 10 accepts the 7,000 perturbations from `controlled-full`, with 1,000 per violation class. The 1,000 clean rows in the archived CSV are optional. The terminal reports the total, perturbed, and clean input counts. The script uses `sample_id` when available and falls back to `request_id`. Table 12 requires 5,000 independent request outcomes. The script reports missing columns, incomplete sample counts, and missing final reference outcomes. Label cells accept blank values, individual labels, pipe-delimited labels, or JSON arrays of labels.
+
+The CSV export includes `final_reference_labels` and `final_reference_valid` from the independent final reference check, `final_accepted` for final verifier acceptance, and `independent_valid` for the initial reference validity used in Table 12. Earlier exports provide equivalent residual and acceptance fields. When an earlier export lacks a separate `independent_valid` value, Table 12 uses the recorded `initial_reference_valid`. The first-pass-only `controlled` export lacks the final reference outcomes required to reproduce both Table 10 rates.
+
+Table 10 counts first-pass target labels and final responses with any independent reference violation, each divided by the number of perturbations in the corresponding class. It excludes clean candidates from these rates and averages the seven unrounded class rates for each Overall percentage. The revised records reproduce 100.0% recall and 0.0% residual violations for schema, scene, illegal-action, and duplicate-step perturbations, with overall rates of 98.1% and 0.8%, respectively.
+
+Table 12 divides final reference-valid non-fallback responses, requests with a retry, and fallback requests by all requests. False Rejection Rate divides rejected reference-valid initial candidates by all reference-valid initial candidates. Retry Recovery Rate divides verifier-accepted non-fallback retries by all retried requests. Both tables display percentages to one decimal place.
+
+### Execute the verification examples
+
+```bash
+python scripts/run_verification_examples.py --input examples/verification_examples.jsonl --output evaluation_outputs/verification_reproduction/verification_example_outcomes.jsonl
+```
+
+The examples use the project's verifier dependencies and run without model inference or a UE5 session. Each row supplies a base response, runtime state, retrieved evidence, task graph, reference state, and the selected class and subtype. The command runs the actual injector and verifier and emits the perturbed response, first-pass labels, and independent reference labels. The verifier detects the out-of-set evidence citation. The association example demonstrates an inadmissible citation in the retrieved set that passes the online ID-membership check. These ten mechanism examples are separate from the 8,000 and 5,000 archived outcomes.
+
+### Execute the full evaluation with candidate inputs
+
+All verifier procedures use the existing pipeline, one retry at most, and conservative fallback where needed. For offline evaluation, `retrieved_evidence` is the preferred already-selected generation-time evidence collection; `evidence` remains compatible as the legacy selected collection. The records are serialized and verified in their supplied order without re-filtering, embedding, ranking, or top-k truncation, and the same collection is used for the initial candidate, retry, and fallback. Independent reference information must be supplied for the dimensions being checked. Legal actions are resolved in this order: `reference_legal_actions`, `reference_labels.reference_legal_actions`, `reference.legal_actions`, then `reference_runtime_state`/`reference_state.action.available_actions`; an explicit empty list is authoritative, and a missing set is unevaluable rather than copied from `runtime_state`. The same reference context is rechecked against the actual initial, retry, and final responses. Supplied final labels are retained only as `supplied_final_reference_*` cross-check fields; formal final validity and residual labels come from the recomputed final response. Natural full-sample rates are reported as `null` when a final reference check is unevaluable; all tracks retain evaluability counts.
+
+```bash
+# Table 10: Controlled Verification, initial detection (1,000 base + 7,000 perturbations)
+python scripts/run_verifier_evaluation.py --procedure controlled --input path/to/accepted_candidates.jsonl --evaluation-set ../evaluation_outputs/controlled_outcomes.jsonl --evaluation-csv ../evaluation_outputs/controlled_outcomes.csv --output ../evaluation_outputs/controlled_metrics.json
 
 # Table 10: Controlled Verification, full residual procedure
-python scripts/run_verifier_evaluation.py --procedure controlled-full --input path/to/candidates_with_retries.jsonl --evaluation-set ../evaluation_outputs/controlled_outcomes.jsonl --output ../evaluation_outputs/controlled_full_metrics.json
+python scripts/run_verifier_evaluation.py --procedure controlled-full --input path/to/candidates_with_retries.jsonl --evaluation-set ../evaluation_outputs/controlled_full_outcomes.jsonl --evaluation-csv ../evaluation_outputs/controlled_full_outcomes.csv --output ../evaluation_outputs/controlled_full_metrics.json
 
 # Table 11: Verification on Naturally Generated Candidates
 python scripts/run_verifier_evaluation.py --procedure natural --input path/to/candidates.jsonl --evaluation-set ../evaluation_outputs/natural_outcomes.jsonl --output ../evaluation_outputs/natural_metrics.json
@@ -87,8 +135,8 @@ python scripts/run_verifier_evaluation.py --procedure natural --input path/to/ca
 # Table 11: separate EAI-VirtualHome and UE5 records plus CSV summaries
 python scripts/run_table11_evaluation.py --eai-input path/to/eai_candidates.jsonl --ue5-input path/to/ue5_candidates.jsonl --output-dir ../evaluation_outputs/table11
 
-# Table 12: Verification Acceptance and Recovery
-python scripts/run_verifier_evaluation.py --procedure full --input path/to/request_candidates.jsonl --evaluation-set ../evaluation_outputs/full_outcomes.jsonl --output ../evaluation_outputs/full_metrics.json
+# Table 12: Verification Acceptance and Recovery (5,000 requests)
+python scripts/run_verifier_evaluation.py --procedure full --input path/to/request_candidates.jsonl --evaluation-set ../evaluation_outputs/full_outcomes.jsonl --evaluation-csv ../evaluation_outputs/full_outcomes.csv --output ../evaluation_outputs/full_metrics.json
 
 # Table 11 action/reference consistency audit (optional Table 6/14 outputs are external)
 python scripts/audit_table11.py --eai-records ../evaluation_outputs/table11/table11_eai_records.csv --ue5-records ../evaluation_outputs/table11/table11_ue5_records.csv --ue5-replay UE5_24_sequences_480_requests/replay_requests.jsonl --ue5-labels UE5_24_sequences_480_requests/reference_labels.jsonl --output ../evaluation_outputs/table11/table11_consistency_audit.json
@@ -96,7 +144,13 @@ python scripts/audit_table11.py --eai-records ../evaluation_outputs/table11/tabl
 
 `natural` first runs the independent reference check on the original LLM candidate, then runs online verification, a real retry if rejected, fallback if needed, and an independent final reference check. It reports natural violation rate before verification, request-level detection recall, false rejection, retry, recovery, fallback, residual violation, and valid non-fallback coverage, with numerators, denominators, and reference-evaluation completeness. Controlled experiments retain their seven-class detection and residual aggregation separately.
 
-The procedure-to-table mapping is explicit: `controlled` and `controlled-full` are Table 10, `natural` is Table 11, and `full` is Table 12. Table 11 records preserve initial, retry, and final verifier results separately from independent reference validity, including supplied-label agreement fields. Its action audit indexes records by dataset, request ID, run ID, and explicitly supplied evaluation stage. Only complete identical identities are strictly compared; missing metadata, different runs, different stages, and duplicate identities are reported rather than inferred or overwritten. The audit checks that final illegal-action requests are included in the final residual-reference set when the same request-level records are supplied. The project does not contain the original EAI-VirtualHome or LLM candidate records; provide those records through the command-line input paths.
+Table 10 uses 1,000 clean candidates and 7,000 perturbations, with one perturbation per violation class for each clean candidate. The core verifier deterministically detects actual schema violations and duplicate steps. Entity injection excludes objects named in scene relations. Evidence association uses scene and task applicability, and progress and order injections use the active branch and task prerequisites. `controlled` measures Detection Recall from the target label returned on the first pass. `controlled-full` uses the same perturbations, runs one verifier-guided retry when required, and applies the conservative fallback if the retry fails validation. Residual Violation Rate uses independent reference checks on the final response. Each Overall metric is the macro mean of the seven class rates.
+
+Diversified subtypes are exposed through `inject_violation(..., violation_subtype=...)` and `VIOLATION_SUBTYPES`: schema (`missing_required_field`, `field_type_error`, `nested_field_type_error`, `malformed_json`), scene (`entity_reference`, `location_reference`, `relation_reference`), evidence (`invalid_evidence_id`, `out_of_retrieved_set`, `evidence_association`), progress (`current_step`, `completion_status`, `remaining_steps`, `branch_path`), order (`unmet_predecessor`, `reversed_dependency`, `conflicting_predecessors`), illegal action (`out_of_legal_set`, `unmet_precondition`, `unavailable_state_action`), and duplicate step (`current_in_remaining`, `repeated_remaining`, `completed_reintroduced`). For each candidate, the evaluator starts with the row's assigned subtype or an explicit preference from `violation_subtypes`. It checks that the perturbation changes the candidate and creates the target violation using the independent reference context when evaluable. Legacy inputs with incomplete references use the supplied runtime facts to check perturbation validity. If a subtype yields no valid perturbation, the evaluator tries the other existing subtypes in that class in deterministic order. It records the selected subtype and uses the existing subtype-specific or class-level retry lookup. If all subtypes fail, it reports the affected candidate and class so the experiment keeps its per-class sample size.
+
+The procedure-to-table mapping is explicit: `controlled` and `controlled-full` are Table 10, `natural` is Table 11, and `full` is Table 12. Table 10 records preserve `sample_id`, `base_candidate_id`, `violation_type`, `violation_subtype`, `original_candidate`, `perturbed_candidate`, `reference_violations`, `detected_violations`, `target_violation_detected`, first-pass acceptance/rejection, retry/fallback decisions, `final_response`, and independent residual status. Table 12 accepts `runtime_state`, `reference_state`, `task_graph`, `retrieved_evidence`, `initial_candidate` (legacy `response` is supported), and `retry_candidate` (legacy `retry_response`/`retry_responses` are supported). Its JSONL/CSV records contain the same request-level retry and fallback fields plus `initial_reference_valid` and `final_reference_valid`. The initial, retry, and final candidates are checked independently against the supplied reference context; the fixed `retrieved_evidence` collection is reused without re-ranking or truncation. Table 10 overall values are macro averages over the seven violation classes, with integer numerators and denominators retained in the metric JSON.
+
+Full evaluation requires the original candidate JSONL from the experiment runs. Supply the clean base candidates for Table 10 or the 5,000 initial candidates for Table 12 at the input paths above, together with the runtime state, selected evidence, task graph where applicable, independent reference context, and any verifier-guided retry candidates. The archive supplies aggregate and request-level outcome CSVs and small verification examples. Obtain the full candidate JSONL from the experiment authors.
 
 ## Environment-record robustness inputs
 
