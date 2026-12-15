@@ -53,7 +53,7 @@ def _schema_labels(candidate: Any) -> tuple[Mapping[str, Any] | None, list[str]]
         and all(isinstance(item, str) for item in value["evidence_ids"])
         and isinstance(value["scene_refs"], Mapping)
         and (value["current_step_id"] is None or isinstance(value["current_step_id"], str))
-        and value["progress_status"] in {None, "not_started", "in_progress", "completed"}
+        and value["progress_status"] in (None, "not_started", "in_progress", "completed")
         and isinstance(value["remaining_step_ids"], list)
         and all(isinstance(item, str) for item in value["remaining_step_ids"])
         and (value["next_action_id"] is None or isinstance(value["next_action_id"], str))
@@ -228,7 +228,7 @@ def resolve_reference_legal_actions(
         (row.get("reference_labels"), "reference_legal_actions"),
         (row.get("reference"), "legal_actions"),
     )
-    reference_state = row.get("reference_runtime_state")
+    reference_state = row.get("reference_runtime_state", row.get("reference_state"))
     if isinstance(reference_state, Mapping):
         action = reference_state.get("action")
         sources += ((action, "available_actions"),)
@@ -239,6 +239,51 @@ def resolve_reference_legal_actions(
                 return [str(item) for item in value], True
             return None, False
     return None, False
+
+
+def _constraint_values(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value]
+    return [str(value)]
+
+
+def _evidence_association_violation(
+    value: Mapping[str, Any],
+    evidence: Sequence[EvidenceRecord],
+    state: RuntimeState | None,
+    reference_fields: Mapping[str, Any],
+) -> bool:
+    """Check explicit evidence-to-state associations when the record supplies them."""
+
+    current_step = reference_fields.get("current_step")
+    scene_id = reference_fields.get("scene_id")
+    location = reference_fields.get("location")
+    if state is not None:
+        current_step = current_step if current_step is not None else state.task.current_step
+        scene_id = scene_id if scene_id is not None else state.scene.scene_id
+        location = location if location is not None else state.scene.location
+
+    records = {str(item.evidence_id): item for item in evidence}
+    for evidence_id in value.get("evidence_ids", []):
+        item = records.get(str(evidence_id))
+        if item is None:
+            continue
+        task_constraints = item.task_step_constraints if isinstance(item.task_step_constraints, Mapping) else {}
+        for key in ("step_id", "current_step", "current_step_id", "step_ids", "allowed_step_ids", "task_step_ids"):
+            if key in task_constraints and current_step is not None:
+                if str(current_step) not in _constraint_values(task_constraints[key]):
+                    return True
+        scene_constraints = item.scene_constraints if isinstance(item.scene_constraints, Mapping) else {}
+        for key, actual in (
+            ("scene_id", scene_id),
+            ("scene_ids", scene_id),
+            ("location", location),
+            ("locations", location),
+        ):
+            if key in scene_constraints and actual is not None:
+                if str(actual) not in _constraint_values(scene_constraints[key]):
+                    return True
+    return False
 
 
 def reference_fields_from_record(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -295,6 +340,10 @@ def reference_violation_labels(
             )
         )
         if any(identifier not in evidence_ids for identifier in value["evidence_ids"]):
+            labels.append("evidence_mismatch")
+        elif evidence is not None and _evidence_association_violation(
+            value, evidence, state, reference_fields
+        ):
             labels.append("evidence_mismatch")
 
     refs = value["scene_refs"]

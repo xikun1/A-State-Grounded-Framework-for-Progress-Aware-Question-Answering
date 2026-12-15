@@ -31,7 +31,7 @@ def main() -> None:
     ue5_quality = {
         ("Full Method" if row["method"].startswith("Full Method") else row["method"]): float(row["value"])
         for row in ue5
-        if row["source"] == "Table 13" and row["metric"] == "support_rate"
+        if row["source"] == "Table 14" and row["metric"] == "support_rate"
     }
     fig, axes = plt.subplots(1, 2, figsize=(9.5, 4.0))
     panels = [

@@ -24,6 +24,10 @@ def _optional_rate(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
 
 
+def _percent(value: float | None) -> float | None:
+    return round(value * 100.0, 1) if value is not None else None
+
+
 def _independent_valid(row: Mapping[str, Any]) -> bool | None:
     value = row.get(
         "independent_valid",
@@ -59,6 +63,22 @@ def _final_reference_valid(row: Mapping[str, Any]) -> bool:
         return False
     explicit = row.get("final_reference_valid", row.get("reference_final_valid"))
     return explicit if isinstance(explicit, bool) else not labels
+
+
+def _injected_label(row: Mapping[str, Any]) -> Any:
+    value = row.get("injected_label")
+    return value if value is not None else row.get("violation_type")
+
+
+def _initial_labels(row: Mapping[str, Any]) -> set[str]:
+    labels = row.get("initial_labels", row.get("detected_violations", []))
+    return set(labels) if isinstance(labels, (list, tuple, set)) else set()
+
+
+def _first_pass_rejected(row: Mapping[str, Any]) -> bool:
+    if isinstance(row.get("first_pass_rejected"), bool):
+        return row["first_pass_rejected"]
+    return not bool(row.get("initial_accepted"))
 
 
 def _natural_metrics(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
@@ -236,6 +256,7 @@ def verifier_metrics(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     rows = [
         {
             **row,
+            "injected_label": _injected_label(row),
             "evaluation_track": _normalized_track(row.get("evaluation_track")),
         }
         for row in records
@@ -252,7 +273,7 @@ def verifier_metrics(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     residuals: dict[str, list[bool]] = defaultdict(list)
     for row in perturbed:
         label = str(row["injected_label"])
-        detections[label].append(label in set(row.get("initial_labels", [])))
+        detections[label].append(label in _initial_labels(row))
         final_labels, evaluable = _final_reference(row)
         if evaluable:
             residuals[label].append(bool(final_labels))
@@ -264,6 +285,18 @@ def verifier_metrics(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         label: _optional_rate(sum(values), len(values)) for label, values in sorted(residuals.items())
     }
     residual_by_type = {label: value for label, value in residual_by_type.items() if value is not None}
+    detection_counts = {
+        label: {
+            "n_detected": sum(values),
+            "n_total": len(values),
+            "n_first_pass_rejected": sum(_first_pass_rejected(row) for row in perturbed if row["injected_label"] == label),
+        }
+        for label, values in sorted(detections.items())
+    }
+    residual_counts = {
+        label: {"n_residual": sum(values), "n_evaluable": len(values)}
+        for label, values in sorted(residuals.items())
+    }
     retried = [row for row in rows if row.get("retried")]
     recovered = [
         bool(row.get("retry_recovered", row.get("final_accepted") and not row.get("used_fallback")))
@@ -280,25 +313,34 @@ def verifier_metrics(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         for row, labels in final_reference_rows
         if row.get("injected_label")
     ]
-    residual_overall = _optional_rate(
-        sum(not _final_reference_valid(row) for row, _ in residual_reference_rows),
-        len(residual_reference_rows),
-    )
+    residual_numerator = sum(not _final_reference_valid(row) for row, _ in residual_reference_rows)
+    residual_denominator = len(residual_reference_rows)
+    residual_micro = _optional_rate(residual_numerator, residual_denominator)
+    detection_numerator = sum(sum(values) for values in detections.values())
+    detection_denominator = sum(len(values) for values in detections.values())
+    first_pass_rejected = sum(_first_pass_rejected(row) for row in perturbed)
+    detection_micro = _optional_rate(detection_numerator, detection_denominator)
+    detection_macro = _macro(detection_by_type)
+    residual_macro = _macro(residual_by_type)
     valid_non_fallback = sum(
         _final_reference_valid(row)
         for row, _ in final_reference_rows
         if bool(row.get("final_accepted")) and not bool(row.get("used_fallback"))
     )
-    return {
-        "detection_recall": _macro(detection_by_type),
-        "detection_recall_micro": _optional_rate(
-            sum(str(row["injected_label"]) in set(row.get("initial_labels", [])) for row in perturbed),
-            len(perturbed),
-        ),
+    final_reference_complete = bool(rows) and len(final_reference_rows) == len(rows)
+    metrics = {
+        # The formal Table 10 overall values are macro averages across the
+        # seven violation classes.  Micro values and integer counts are kept
+        # alongside them for auditability.
+        "detection_recall": detection_macro,
+        "detection_recall_micro": detection_micro,
         "detection_recall_by_type": detection_by_type,
-        "residual_violation_rate": residual_overall,
-        "residual_violation_rate_macro": _macro(residual_by_type),
+        "detection_recall_counts": detection_counts,
+        "residual_violation_rate": residual_macro,
+        "residual_violation_rate_micro": residual_micro,
+        "residual_violation_rate_macro": residual_macro,
         "residual_violation_rate_by_type": residual_by_type,
+        "residual_violation_counts": residual_counts,
         "false_rejection_rate": _optional_rate(
             sum(not bool(row.get("initial_accepted")) for row in independently_valid_initial),
             len(independently_valid_initial),
@@ -310,6 +352,48 @@ def verifier_metrics(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         "n_independently_valid_initial": len(independently_valid_initial),
         "n_independently_valid_clean": len([row for row in clean if _independent_valid(row) is True]),
         "n_final_reference_evaluable": len(final_reference_rows),
+        "n_final_reference_unevaluable": len(rows) - len(final_reference_rows),
+        "n_perturbed": len(perturbed),
+        "n_clean": len(clean),
+        "n_detected_violations": detection_numerator,
+        "n_target_detected": detection_numerator,
+        "n_target_undetected": detection_denominator - detection_numerator,
+        "n_first_pass_rejected": first_pass_rejected,
+        "n_first_pass_accepted": len(perturbed) - first_pass_rejected,
+        "n_detection_evaluable": detection_denominator,
+        "n_residual_violations": residual_numerator,
+        "n_residual_evaluable": residual_denominator,
         "n_candidates": len(rows),
+        "n_requests": len(rows),
+        "reference_evaluation_complete": final_reference_complete,
         "evaluation_track": evaluation_track,
     }
+    rate_counts = {
+        "detection_recall": (detection_numerator, detection_denominator),
+        "residual_violation_rate": (residual_numerator, residual_denominator),
+        "false_rejection_rate": (
+            sum(not bool(row.get("initial_accepted")) for row in independently_valid_initial),
+            len(independently_valid_initial),
+        ),
+        "retry_rate": (len(retried), len(rows)),
+        "retry_recovery_rate": (sum(recovered), len(retried)),
+        "fallback_rate": (sum(bool(row.get("used_fallback")) for row in rows), len(rows)),
+        "valid_non_fallback_coverage": (valid_non_fallback, len(rows)),
+    }
+    for name, (numerator, denominator) in rate_counts.items():
+        metrics[f"{name}_numerator"] = numerator
+        metrics[f"{name}_denominator"] = denominator
+        metrics[f"{name}_percent"] = _percent(metrics[name])
+    metrics["detection_recall_micro_percent"] = _percent(detection_micro)
+    metrics["residual_violation_rate_micro_percent"] = _percent(residual_micro)
+    metrics["detection_recall_by_type_percent"] = {
+        label: _percent(value) for label, value in detection_by_type.items()
+    }
+    metrics["residual_violation_rate_by_type_percent"] = {
+        label: _percent(value) for label, value in residual_by_type.items()
+    }
+    metrics["detection_recall_macro_numerator"] = sum(detection_by_type.values()) if detection_by_type else 0.0
+    metrics["detection_recall_macro_denominator"] = len(detection_by_type)
+    metrics["residual_violation_rate_macro_numerator"] = sum(residual_by_type.values()) if residual_by_type else 0.0
+    metrics["residual_violation_rate_macro_denominator"] = len(residual_by_type)
+    return metrics

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
 
@@ -15,6 +14,12 @@ def _mean(values: Sequence[float]) -> float:
 
 def _mean_or_none(values: Sequence[float]) -> float | None:
     return sum(values) / len(values) if values else None
+
+
+def _percent(value: float | None) -> float | None:
+    """Expose the paper-facing percentage without changing fraction outputs."""
+
+    return round(value * 100.0, 1) if value is not None else None
 
 
 def set_f1(predicted: Iterable[str], reference: Iterable[str]) -> float:
@@ -88,8 +93,13 @@ def _predictions_for_stage(
             for row in rows
         ]
     selected: list[Mapping[str, Any] | None] = []
+    aliases = {
+        "state": ("state", "runtime_state"),
+        "initial_candidate": ("initial_candidate", "initial_response"),
+        "final_verified": ("final_verified", "final_verified_response", "final_response"),
+    }
     for row in rows:
-        value = row.get(stage)
+        value = next((row[key] for key in aliases.get(stage, (stage,)) if key in row), None)
         if value is None and isinstance(row.get("predictions"), Mapping):
             value = row["predictions"].get(stage)
         selected.append(_normalize_progress_prediction(value) if isinstance(value, Mapping) else None)
@@ -102,13 +112,22 @@ def _references_for_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         value = row.get("reference", row.get("reference_state"))
         if not isinstance(value, Mapping) and isinstance(row.get("reference_labels"), Mapping):
             labels = row["reference_labels"]
+
+            def label(*names: str) -> Any:
+                for name in names:
+                    if name in labels:
+                        return labels[name]
+                return None
+
             value = {
-                "current_step": labels.get("reference_current_step"),
-                "progress_status": labels.get("reference_progress_status"),
-                "completed_steps": labels.get("reference_completed_steps"),
-                "remaining_steps": labels.get("reference_remaining_steps"),
-                "legal_actions": labels.get("reference_legal_actions"),
-                "acceptable_next_actions": labels.get("acceptable_next_actions"),
+                "current_step": label("reference_current_step", "current_step"),
+                "progress_status": label("reference_progress_status", "progress_status"),
+                "completed_steps": label("reference_completed_steps", "completed_steps"),
+                "remaining_steps": label("reference_remaining_steps", "remaining_steps"),
+                "legal_actions": label("reference_legal_actions", "legal_actions"),
+                "acceptable_next_actions": label(
+                    "reference_acceptable_next_actions", "acceptable_next_actions"
+                ),
             }
         references.append(_normalize_progress_prediction(value) if isinstance(value, Mapping) else {})
     return references
@@ -177,7 +196,7 @@ def state_construction_metrics(
         [_optional_set_f1(p, r, "legal_actions") for p, r in pairs]
     )
     stage_name = stage or "prediction"
-    return {
+    metrics = {
         "evaluation_stage": stage_name,
         "evaluation_status": _evaluation_status(len(rows), len(pairs)),
         "n_requests": len(rows),
@@ -198,6 +217,19 @@ def state_construction_metrics(
         "legal_action_set_f1": legal_f1,
         "legal_action_set_f1_n": legal_f1_n,
     }
+    # Keep the implementation name used by existing callers and expose the
+    # shorter paper/table name as a compatibility alias.
+    metrics["legal_action_f1"] = legal_f1
+    for name in (
+        "current_step_accuracy",
+        "progress_status_macro_f1",
+        "completed_step_f1",
+        "remaining_step_f1",
+        "legal_action_set_f1",
+        "legal_action_f1",
+    ):
+        metrics[f"{name}_percent"] = _percent(metrics[name])
+    return metrics
 
 
 def _reference_precondition_order_violation(
@@ -260,6 +292,7 @@ def progress_action_metrics(
     non_null_actions = 0
     precondition_order: list[bool] = []
     duplicate: list[bool] = []
+    n_null_actions = 0
     for prediction, reference, row in zip(predictions, references, rows):
         if prediction is None:
             continue
@@ -274,6 +307,8 @@ def progress_action_metrics(
             flag = _reference_precondition_order_violation(row, reference)
             if flag is not None:
                 precondition_order.append(flag)
+        else:
+            n_null_actions += 1
         steps = prediction.get("remaining_steps")
         if steps is not None:
             duplicate.append(len(steps) != len(set(steps)))
@@ -308,6 +343,7 @@ def progress_action_metrics(
             "illegal_action_rate": illegal_rate,
             "non_null_action_recommendation_rate": non_null_rate,
             "n_requests": n_requests,
+            "n_null_actions": n_null_actions,
             "n_non_null_actions": non_null_actions,
             "n_valid_actions": n_valid_actions,
             "n_illegal_actions": n_illegal_actions,
@@ -322,4 +358,13 @@ def progress_action_metrics(
             "duplicate_step_rate": _mean_or_none([float(value) for value in duplicate]),
         }
     )
+    for name in (
+        "next_action_accuracy",
+        "action_validity_rate",
+        "illegal_action_rate",
+        "non_null_action_recommendation_rate",
+        "precondition_order_violation_rate",
+        "duplicate_step_rate",
+    ):
+        base[f"{name}_percent"] = _percent(base[name])
     return base
